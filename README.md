@@ -57,6 +57,22 @@ python list_bucket_structure.py --sizes --modified
 
 # Limit to a prefix, target a different bucket, and save to a file
 python list_bucket_structure.py --bucket other-bucket --prefix raw/ --output tree.txt
+
+# Collapse programmatically-named siblings (e.g. hundreds of timestamped
+# snapshot files) into one summary line per naming pattern
+python list_bucket_structure.py --sizes --modified --condense
+```
+
+`--condense` groups sibling files whose names differ only by digits (e.g.
+`snapshot_082346489951.csv`, `snapshot_083447126115.csv`, ... ->
+`snapshot_#.csv`) and collapses any group of `--group-threshold` (default 3)
+or more into one line showing the file count, average/total size, and the
+modified-time range:
+
+```
+├── intraday/
+│   └── 20260623/
+│       └── snapshot_#.csv  (320 files, ~36.1KB each, 11.3MB total, 2026-06-23 12:23:46 → 2026-06-23 20:14:53 UTC)
 ```
 
 Credentials only need read access (`ListBucket` / `GetObject` are sufficient --

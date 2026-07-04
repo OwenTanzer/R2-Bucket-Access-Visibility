@@ -22,7 +22,9 @@ Usage:
 
 import argparse
 import os
+import re
 import sys
+from collections import defaultdict
 from datetime import datetime, timezone
 
 import boto3
@@ -94,29 +96,84 @@ def build_tree(objects) -> Node:
     return root
 
 
-def render_tree(node: Node, prefix: str, lines: list[str],
-                 show_sizes: bool, show_modified: bool) -> None:
-    children = sorted(
-        node.children.items(),
-        key=lambda kv: (kv[1].is_file and not kv[1].children, kv[0].lower()),
-    )
-    for i, (name, child) in enumerate(children):
-        is_last = i == len(children) - 1
-        connector = "└── " if is_last else "├── "
+def _template(name: str) -> str:
+    """Collapse digit runs so programmatically-named siblings share a key,
+    e.g. snapshot_082346489951.csv and snapshot_083447126115.csv -> snapshot_#.csv"""
+    return re.sub(r"\d+", "#", name)
 
-        suffix = ""
-        if child.is_file:
+
+def _group_files(files: list[tuple[str, "Node"]], threshold: int):
+    """Group leaf files by naming template. Groups with >= threshold members are
+    collapsed; smaller groups are returned as individual entries."""
+    groups: dict[str, list[tuple[str, Node]]] = defaultdict(list)
+    order: list[str] = []
+    for name, node in files:
+        t = _template(name)
+        if t not in groups:
+            order.append(t)
+        groups[t].append((name, node))
+
+    entries = []
+    for t in order:
+        items = groups[t]
+        if len(items) >= threshold:
+            entries.append(("group", t, items))
+        else:
+            for name, node in items:
+                entries.append(("file", name, node))
+    return entries
+
+
+def render_tree(node: Node, prefix: str, lines: list[str],
+                 show_sizes: bool, show_modified: bool,
+                 condense: bool = False, threshold: int = 3) -> None:
+    dirs = [(name, child) for name, child in node.children.items()
+            if not (child.is_file and not child.children)]
+    files = [(name, child) for name, child in node.children.items()
+             if child.is_file and not child.children]
+
+    file_entries = _group_files(files, threshold) if condense else \
+        [("file", name, child) for name, child in files]
+    entries = [("dir", name, child) for name, child in dirs] + file_entries
+    entries.sort(key=lambda e: (0 if e[0] == "dir" else 1, e[1].lower()))
+
+    for i, entry in enumerate(entries):
+        is_last = i == len(entries) - 1
+        connector = "└── " if is_last else "├── "
+        child_prefix = prefix + ("    " if is_last else "│   ")
+
+        if entry[0] == "dir":
+            _, name, child = entry
+            lines.append(f"{prefix}{connector}{name}")
+            render_tree(child, child_prefix, lines, show_sizes, show_modified,
+                        condense, threshold)
+
+        elif entry[0] == "file":
+            _, name, child = entry
             extras = []
             if show_sizes and child.size is not None:
                 extras.append(_human_size(child.size))
             if show_modified and child.modified is not None:
                 extras.append(child.modified.strftime("%Y-%m-%d %H:%M:%S UTC"))
-            if extras:
-                suffix = "  [" + ", ".join(extras) + "]"
+            suffix = "  [" + ", ".join(extras) + "]" if extras else ""
+            lines.append(f"{prefix}{connector}{name}{suffix}")
 
-        lines.append(f"{prefix}{connector}{name}{suffix}")
-        render_tree(child, prefix + ("    " if is_last else "│   "),
-                    lines, show_sizes, show_modified)
+        else:  # group
+            _, template, items = entry
+            sizes = [c.size for _, c in items if c.size is not None]
+            mods = [c.modified for _, c in items if c.modified is not None]
+
+            desc = [f"{len(items)} files"]
+            if sizes:
+                total = sum(sizes)
+                avg = total / len(sizes)
+                desc.append(f"~{_human_size(avg)} each, {_human_size(total)} total")
+            if mods:
+                lo, hi = min(mods), max(mods)
+                desc.append(f"{lo.strftime('%Y-%m-%d %H:%M:%S')} → "
+                            f"{hi.strftime('%Y-%m-%d %H:%M:%S')} UTC")
+
+            lines.append(f"{prefix}{connector}{template}  ({', '.join(desc)})")
 
 
 def main():
@@ -127,6 +184,12 @@ def main():
     parser.add_argument("--prefix", default="", help="Only list keys under this prefix")
     parser.add_argument("--sizes", action="store_true", help="Show human-readable object sizes")
     parser.add_argument("--modified", action="store_true", help="Show last-modified timestamps")
+    parser.add_argument("--condense", action="store_true",
+                        help="Collapse programmatically-named siblings (digits varying) into "
+                             "one summary line per naming pattern")
+    parser.add_argument("--group-threshold", type=int, default=3,
+                        help="Minimum siblings sharing a naming pattern before collapsing "
+                             "(default: 3, only used with --condense)")
     parser.add_argument("--output", help="Also write the tree to this file")
     args = parser.parse_args()
 
@@ -147,7 +210,8 @@ def main():
 
     lines = [f"{bucket}/"]
     root = build_tree(objects)
-    render_tree(root, "", lines, args.sizes, args.modified)
+    render_tree(root, "", lines, args.sizes, args.modified,
+                args.condense, args.group_threshold)
 
     total_size = sum(o.get("Size", 0) for o in objects)
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
